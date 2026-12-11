@@ -1,0 +1,64 @@
+name: Release
+
+# Every push to main builds the static binaries the container image downloads
+# (runepost-linux-amd64, runepost-linux-arm64, checksums.txt) and publishes:
+#
+#   1. a versioned release, vMAJOR.MINOR.PATCH, from scripts/next-version.sh:
+#      default patch bump, "#minor" / "#major" in a commit message bump those,
+#      "[skip release]" in the newest commit publishes no version;
+#   2. a rolling release tagged "latest", replaced on EVERY push, so
+#      .../releases/download/latest/runepost-linux-amd64 always exists and is
+#      always the newest main. It is marked pre-release so GitHub's own
+#      "Latest release" badge keeps pointing at the newest version.
+#
+# Run manually to build and check only.
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release
+  cancel-in-progress: false
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0 # tags and history, for the version
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+      - name: Version
+        id: version
+        run: |
+          next=$(scripts/next-version.sh)
+          echo "next=$next" >> "$GITHUB_OUTPUT"
+          echo "build=${next:-latest-${GITHUB_SHA::7}}" >> "$GITHUB_OUTPUT"
+          echo "versioned release: ${next:-none}"
+      - run: make check
+      - name: Build
+        run: make dist verify VERSION=${{ steps.version.outputs.build }}
+      - uses: actions/upload-artifact@v4
+        with:
+          name: runepost-binaries
+          path: dist/*
+      - name: Publish version
+        if: github.event_name == 'push' && steps.version.outputs.next != ''
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release create "${{ steps.version.outputs.next }}" dist/* --target "$GITHUB_SHA" --generate-notes --latest
+      - name: Publish latest
+        if: github.event_name == 'push'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release delete latest --cleanup-tag --yes || true
+          gh release create latest dist/* --target "$GITHUB_SHA" --prerelease --latest=false \
+            --title "latest" \
+            --notes "Rolling build of main at $GITHUB_SHA (${{ steps.version.outputs.build }}). Replaced on every push; pin a vX.Y.Z release for reproducible builds."
