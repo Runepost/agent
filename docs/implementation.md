@@ -13,13 +13,13 @@ Choices this repository made where [SPEC.md](../SPEC.md) was open or marked **AS
 ## MCP
 
 - Streamable-HTTP style JSON-RPC over `POST` only, one server per `run`, bound to `mcp.bind` on a random port. `mcp.transport: stdio` is accepted by config but **not implemented**; `validate` and `run` reject it.
-- Per-run config, written to `tasks/<task>/mcp/` with mode 0600 and removed after the run (**ASSUMPTION**, verify per harness version): claude `--mcp-config <file>`, copilot `--additional-mcp-config @<file>`, opencode via the `OPENCODE_CONFIG_CONTENT` environment variable.
+- Per-run config, written to `run/tasks/<task>/mcp/` with mode 0600 and removed after the run (**ASSUMPTION**, verify per harness version): claude `--mcp-config <file>`, copilot `--additional-mcp-config @<file>`, opencode via the `OPENCODE_CONFIG_CONTENT` environment variable.
 - `reject` requires non-empty feedback; `goto_step` feedback is optional.
 
 ## Flow and engine details
 
 - **Turn counter:** the highest `{step}.{n}.p.md` in `history/` plus one. A run that never started (all harnesses in a usage-limit window, shutdown) deletes its files, so no turn is consumed.
-- **Accepted artifacts:** the frontmatter keeps `artifacts: {step: turn}` for the latest artifact of a step that was not rejected. Prompts read that file fresh from `history/`, so edits are included. `tasks/<task>/<step>.md` is a copy.
+- **Accepted artifacts:** the frontmatter keeps `artifacts: {step: turn}` for the latest artifact of a step that was not rejected. Prompts read that file fresh from `history/`, so edits are included. `run/tasks/<task>/<step>.md` is a copy.
 - **Feedback pointer:** `feedback:` in the frontmatter names the `.f.md` file that sent the task to its current step; it is cleared after that step has run.
 - **`max-turns`:** counts runs of a step since the last escalation. After the marker is removed the count starts again (`turn-floor:` in the frontmatter), otherwise a task would park forever.
 - **Retries** rerun the same turn (files are overwritten) with exponential backoff from 10 s. A failing `builtin: run` (non-zero exit) is not an error: it goes to `on-fail`.

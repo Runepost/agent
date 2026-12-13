@@ -38,10 +38,28 @@ func CommonDir(ctx context.Context, dir string) (string, error) {
 	return filepath.Clean(out), nil
 }
 
-const ExcludeLine = "/.runepost/"
+// ExcludeLines are what runepost keeps out of git: its runtime folder and the
+// machine-local config. Everything else in .runepost/ (config.yaml, flows/,
+// prompts/, worktree-setup.sh) can be committed.
+var ExcludeLines = []string{"/.runepost/run/", "/.runepost/config.local.yaml"}
 
-// CheckExclude verifies .runepost/ is excluded and untracked. A workdir that
-// is not a git repo passes.
+// legacyExcludeLine is what older versions wrote. It hides the whole folder,
+// so the config and flows could not be committed. CheckExclude still accepts
+// it (nothing breaks on upgrade); FixExclude replaces it.
+const legacyExcludeLine = "/.runepost/"
+
+func excludeLines(common string) (set map[string]bool, path string) {
+	path = filepath.Join(common, "info", "exclude")
+	set = map[string]bool{}
+	b, _ := os.ReadFile(path)
+	for _, l := range strings.Split(string(b), "\n") {
+		set[strings.TrimSpace(l)] = true
+	}
+	return set, path
+}
+
+// CheckExclude verifies the runtime files are excluded and untracked. A
+// workdir that is not a git repo passes.
 func CheckExclude(ctx context.Context, workdir string) error {
 	if !IsRepo(workdir) {
 		return nil
@@ -50,23 +68,22 @@ func CheckExclude(ctx context.Context, workdir string) error {
 	if err != nil {
 		return err
 	}
-	b, _ := os.ReadFile(filepath.Join(common, "info", "exclude"))
-	found := false
-	for _, l := range strings.Split(string(b), "\n") {
-		if strings.TrimSpace(l) == ExcludeLine {
-			found = true
+	set, path := excludeLines(common)
+	if !set[legacyExcludeLine] {
+		for _, l := range ExcludeLines {
+			if !set[l] {
+				return fmt.Errorf("%s is missing %s (run `runepost validate --fix`)", path, l)
+			}
 		}
 	}
-	if !found {
-		return fmt.Errorf("%s is missing %s (run `runepost validate --fix`)", filepath.Join(common, "info", "exclude"), ExcludeLine)
-	}
-	if out, _ := Run(ctx, workdir, "ls-files", ".runepost"); out != "" {
-		return fmt.Errorf(".runepost is tracked by git (%s); untrack it with `git rm -r --cached .runepost`", firstLine(out))
+	if out, _ := Run(ctx, workdir, "ls-files", ".runepost/run", ".runepost/config.local.yaml"); out != "" {
+		return fmt.Errorf("%s is tracked by git, but it is runtime state or local config; untrack it with `git rm -r --cached .runepost/run .runepost/config.local.yaml`", firstLine(out))
 	}
 	return nil
 }
 
-// FixExclude appends the exclude line when missing.
+// FixExclude makes the exclude file list ExcludeLines, replacing the legacy
+// whole-folder line. It leaves all other lines alone.
 func FixExclude(ctx context.Context, workdir string) error {
 	if !IsRepo(workdir) {
 		return nil
@@ -75,20 +92,31 @@ func FixExclude(ctx context.Context, workdir string) error {
 	if err != nil {
 		return err
 	}
-	p := filepath.Join(common, "info", "exclude")
+	set, p := excludeLines(common)
 	b, _ := os.ReadFile(p)
-	for _, l := range strings.Split(string(b), "\n") {
-		if strings.TrimSpace(l) == ExcludeLine {
-			return nil
+	var keep []string
+	for _, l := range strings.Split(strings.TrimRight(string(b), "\n"), "\n") {
+		if strings.TrimSpace(l) != legacyExcludeLine {
+			keep = append(keep, l)
 		}
+	}
+	if len(b) == 0 {
+		keep = nil
+	}
+	changed := set[legacyExcludeLine]
+	for _, l := range ExcludeLines {
+		if !set[l] {
+			keep = append(keep, l)
+			changed = true
+		}
+	}
+	if !changed {
+		return nil
 	}
 	if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
 		return err
 	}
-	if len(b) > 0 && !strings.HasSuffix(string(b), "\n") {
-		b = append(b, '\n')
-	}
-	return os.WriteFile(p, append(b, []byte(ExcludeLine+"\n")...), 0o644)
+	return os.WriteFile(p, []byte(strings.Join(keep, "\n")+"\n"), 0o644)
 }
 
 func BranchExists(ctx context.Context, dir, branch string) bool {

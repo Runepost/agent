@@ -17,7 +17,7 @@ Needs Go (see `go.mod`). The tests need `git` but no network access and no API k
 
 ```bash
 cd your-repo
-runepost init                 # .runepost/, sample config and flows, git exclude
+runepost init                 # .runepost/, sample config and flows, git exclude (run/ and config.local.yaml only)
 $EDITOR .runepost/config.yaml # list-id, assignee, turn marker, worktrees
 export CLICKUP_TOKEN=...
 runepost validate

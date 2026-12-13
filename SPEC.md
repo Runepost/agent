@@ -35,7 +35,7 @@ runepost [--workdir <path>] <command>
 
 |Command|Purpose|
 |---|---|
-|`init`|Create `.runepost/`, sample config and flows, and add the git exclude entry|
+|`init`|Create `.runepost/`, sample config and flows, and add the git exclude entries|
 |`validate`|Check config, flows, source connectivity, source statuses, MCP wiring and the git exclude (`--fix` repairs the exclude)|
 |`run`|One pass: pick up ready work, process until nothing is runnable, exit|
 |`run --watch`|Same, but loop, polling every `poll-interval`|
@@ -44,38 +44,44 @@ runepost [--workdir <path>] <command>
 
 ```
 <workdir>/.runepost/
-├── config.yaml
-├── config.local.yaml          # machine-specific overrides
-├── worktree-setup.sh          # optional
-├── flows/
+├── config.yaml                # tracked
+├── config.local.yaml          # machine-specific overrides, never tracked
+├── worktree-setup.sh          # optional, tracked
+├── flows/                     # tracked
 │   └── <flow>.yaml
-├── prompts/
+├── prompts/                   # tracked
 │   └── <step>.md              # optional prompt templates
-├── state/
-│   └── harness.json           # usage-limit state per harness
-├── locks/                     # run, task and worktree locks
-├── tasks/
-│   ├── CU-86abc.md            # the task file: task info + append-only log
-│   └── CU-86abc/
-│       ├── attachments/
-│       ├── work/              # cwd for worktree: none steps (created on demand)
-│       ├── plan.md            # latest artifact of a step that was not rejected
-│       └── history/
-│           ├── spec.1.p.md    # prompt
-│           ├── spec.1.md      # artifact (written by the agent)
-│           ├── spec.1.r.md    # raw harness response
-│           └── spec.1.f.md    # feedback given via reject() (only if rejected)
-└── archive/
+└── run/                       # everything runepost writes; never tracked
+    ├── state/
+    │   └── harness.json       # usage-limit state per harness
+    ├── locks/                 # run, task and worktree locks
+    ├── tasks/
+    │   ├── CU-86abc.md        # the task file: task info + append-only log
+    │   └── CU-86abc/
+    │       ├── attachments/
+    │       ├── work/          # cwd for worktree: none steps (created on demand)
+    │       ├── plan.md        # latest artifact of a step that was not rejected
+    │       └── history/
+    │           ├── spec.1.p.md    # prompt
+    │           ├── spec.1.md      # artifact (written by the agent)
+    │           ├── spec.1.r.md    # raw harness response
+    │           └── spec.1.f.md    # feedback given via reject() (only if rejected)
+    ├── archive/
+    └── controller/            # scratch files of the flow-controller
 ```
+
+The configuration (`config.yaml`, `flows/`, `prompts/`, `worktree-setup.sh`) is the part of `.runepost/` worth versioning and can be committed with the project. `run/` and `config.local.yaml` are written by runepost or belong to one machine, and stay out of git.
+
+**Older layout.** Versions before this kept `state/`, `locks/`, `tasks/`, `archive/` and `controller/` directly in `.runepost/`. Any command moves them into `run/` on first use (never overwriting an existing `run/` folder).
 
 ### Git exclude check
 
-`.runepost/` is untracked on purpose, otherwise every branch switch would swap your task state. The check is skipped when the workdir is not a git repo.
+`.runepost/run/` and `.runepost/config.local.yaml` stay untracked on purpose: otherwise every branch switch would swap your task state, and machine-local values would reach other machines. The rest of `.runepost/` can be tracked. The check is skipped when the workdir is not a git repo.
 
 1. Resolve the shared exclude file with `git rev-parse --git-common-dir`, then `<that>/info/exclude`. In a worktree `.git` is a file, so do not use `.git/info/exclude` directly. The common dir is the same for all worktrees.
-2. Ensure it contains the line `/.runepost/`.
-3. Also fail if `git ls-files .runepost` returns anything (something is already tracked).
-4. `run` aborts at startup if the check fails. `init` and `validate --fix` append the line.
+2. Ensure it contains the lines `/.runepost/run/` and `/.runepost/config.local.yaml`. A legacy `/.runepost/` line (older versions) also passes, so an upgrade breaks nothing; it hides the config and flows from `git add`, and `validate --fix` replaces it.
+3. Also fail if `git ls-files .runepost/run .runepost/config.local.yaml` returns anything (runtime state or local config is already tracked).
+4. `run` aborts at startup if the check fails. `init` and `validate --fix` write the lines.
 
 ## 3. Config
 
@@ -237,7 +243,7 @@ Rules:
 - `max-turns` (default 5) guards against loops, for example spec and plan rejecting each other.
 - `builtin: rebase`: the binary runs `git rebase <base-branch>` in the worktree. If it succeeds, the step is done and no agent runs. If it conflicts, the binary aborts the rebase and runs the step's `agent` chain with a prompt naming the conflicting files. The agent runs the rebase itself and resolves the conflicts. **The rebase is always tried without you:** binary first, then the agent chain, then the `on-error` retries. Only when all of that fails does the task get the marker. Never pushes.
 - Every step needs an `agent` or a `builtin`. `validate` checks this.
-- **`worktree: none | volatile | persistent`.** `none` means no git at all for that step: no worktree is claimed, nothing is committed, and the harness runs in `.runepost/tasks/<task>/work/`. The default is `volatile`. A flow can set `worktree` at the top as the default for all its steps, and a step can override it. A flow where every step is `none` has no branch, and `branch` stays empty in the task file. In a mixed flow the branch is created when the first step that needs a worktree runs.
+- **`worktree: none | volatile | persistent`.** `none` means no git at all for that step: no worktree is claimed, nothing is committed, and the harness runs in `.runepost/run/tasks/<task>/work/`. The default is `volatile`. A flow can set `worktree` at the top as the default for all its steps, and a step can override it. A flow where every step is `none` has no branch, and `branch` stays empty in the task file. In a mixed flow the branch is created when the first step that needs a worktree runs.
 - **`builtin: run` with `command`.** The binary runs `command` (a shell string from the flow file, never from task content) in the step's worktree. It needs a worktree, so it cannot be `none`. Exit 0: the step is done and the task advances. Non-zero exit: the task goes to the step named by `on-fail`, with the tail of the output (capped at 20 KB) as feedback. Without `on-fail` the task gets the marker. A spawn error or timeout goes through `on-error`. The binary writes the artifact for this step itself (command, exit code, duration), the full output goes to `.r.md`.
 - **`can-goto: [step ids]`** on a step allows `goto_step` to jump forward to those steps. Backward jumps and the next step are always allowed.
 - The last step ends the flow ([[#8. Finishing a task]]). `done` is required to finish a flow.
@@ -249,7 +255,7 @@ Rules:
 
 A task is **new** when all hold:
 
-- assigned to `assignee`, carries the machine tag, and has no task file in `tasks/`
+- assigned to `assignee`, carries the machine tag, and has no task file in `run/tasks/`
 - its status is not in any flow (or is the source `inbox` status, if one is configured). In field mode this condition is dropped: a task without a task file is new
 
 For a new task the binary picks the flow without an agent where it can:
@@ -272,12 +278,12 @@ The orchestrator loops over ready tasks and assigns each to a free worktree, res
 
 - `harness.<name>.parallel` per harness
 - free persistent worktrees (steps with `worktree: persistent`) and `worktrees.volatile` (all others)
-- harness usage-limit state: when a harness reports a usage limit, record `blocked-until` in `state/harness.json`, move to the next entry in the step's `agent` chain, and if none is available leave the task queued
+- harness usage-limit state: when a harness reports a usage limit, record `blocked-until` in `run/state/harness.json`, move to the next entry in the step's `agent` chain, and if none is available leave the task queued
 - **one step at a time per task**
 
 ### Locking
 
-All locks are files in `.runepost/locks/` containing `{pid, host, started, heartbeat}`.
+All locks are files in `.runepost/run/locks/` containing `{pid, host, started, heartbeat}`.
 
 - `run.lock`: one runepost per workdir.
 - `task-<id>.lock` and `worktree-<name>.lock`: held while a step runs. A heartbeat is written regularly. The task lock also guards writes to the task file ([[#6.4 The task file and its log]]).
@@ -326,7 +332,7 @@ An artifact is **required only when the step advances or parks for approval** (c
 
 ### 6.4 The task file and its log
 
-The task file `tasks/CU-86abc.md` holds the task information and, at the end, the binary's log. Opening it shows exactly which steps ran, when and where.
+The task file `run/tasks/CU-86abc.md` holds the task information and, at the end, the binary's log. Opening it shows exactly which steps ran, when and where.
 
 - **Frontmatter:** current state, rewritten by the binary only, atomically (temp file then rename), while it holds the task lock.
 - **Body sections:** Step artifacts (links), Attachments, **Log**.
@@ -341,7 +347,7 @@ Log line format, grep-friendly and readable in Obsidian:
 
 `timestamp | step.turn | event | key=value details`. Events: `picked-up`, `flow-selected`, `step-start`, `tool` (every MCP tool call), `step-end`, `advance`, `reject`, `parked`, `resumed`, `retry`, `error`, `lock-cleared`, `done`.
 
-Example `tasks/CU-86abc.md`:
+Example `run/tasks/CU-86abc.md`:
 
 ```markdown
 ---
@@ -444,14 +450,14 @@ A task is finished when it has no marker and its source status equals the flow's
 
 1. If the flow used a worktree, make sure everything is committed. A flow that ends with `builtin: rebase` has rebased the branch onto `repo.base-branch` ([[#4. Flows]]). Flows without worktrees skip this.
 2. Remove the machine tag and the turn marker in the source.
-3. Set `state: done`, append the `done` log line, and move `tasks/CU-86abc.md` and its folder to `archive/`.
+3. Set `state: done`, append the `done` log line, and move `tasks/CU-86abc.md` and its folder to `run/archive/`.
 4. **The binary does not push or open a PR.** That is yours to do after the rebase.
 
 ## 9. Execution of a step
 
 1. Check the git exclude (once at startup).
 2. Claim the task lock and, unless the step is `worktree: none`, a free worktree (lock file). Log `step-start`.
-3. `none`: no git. The harness runs in `.runepost/tasks/<task>/work/`, no branch is needed, nothing is claimed. `volatile`: `git worktree add` at `worktrees-dir`, then run `worktree-setup.sh` if it exists. `persistent`: switch to the task branch, creating it from the base branch if this is the first step. Persistent worktrees run `worktree-setup.sh` once when first created. The script gets `WORKTREE_PATH`, `TASK_BRANCH`, `TASK_ID` and `PORT`.
+3. `none`: no git. The harness runs in `.runepost/run/tasks/<task>/work/`, no branch is needed, nothing is claimed. `volatile`: `git worktree add` at `worktrees-dir`, then run `worktree-setup.sh` if it exists. `persistent`: switch to the task branch, creating it from the base branch if this is the first step. Persistent worktrees run `worktree-setup.sh` once when first created. The script gets `WORKTREE_PATH`, `TASK_BRANCH`, `TASK_ID` and `PORT`.
 4. Write the prompt to `history/{step}.{turn}.p.md`.
 5. Start the MCP server for this run and the harness with its per-run MCP config. Heartbeat on the lock, step `timeout`. Stdout goes to `{step}.{turn}.r.md`. Builtin steps (`rebase`, `run`) need no harness and no MCP server: the binary runs them itself, and a rebase conflict is the only case that starts an agent.
 6. When the harness exits, apply the outcome ([[#6.3 Intents, applied when the step ends]]).

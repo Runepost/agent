@@ -53,14 +53,20 @@ type Store struct{ Root string } // the .runepost directory
 
 func New(workdir string) *Store { return &Store{Root: filepath.Join(workdir, ".runepost")} }
 
-func (s *Store) Config() string               { return filepath.Join(s.Root, "config.yaml") }
-func (s *Store) FlowsDir() string             { return filepath.Join(s.Root, "flows") }
-func (s *Store) PromptsDir() string           { return filepath.Join(s.Root, "prompts") }
-func (s *Store) StateDir() string             { return filepath.Join(s.Root, "state") }
-func (s *Store) LocksDir() string             { return filepath.Join(s.Root, "locks") }
-func (s *Store) TasksDir() string             { return filepath.Join(s.Root, "tasks") }
-func (s *Store) ArchiveDir() string           { return filepath.Join(s.Root, "archive") }
-func (s *Store) ControllerDir() string        { return filepath.Join(s.Root, "controller") }
+func (s *Store) Config() string     { return filepath.Join(s.Root, "config.yaml") }
+func (s *Store) FlowsDir() string   { return filepath.Join(s.Root, "flows") }
+func (s *Store) PromptsDir() string { return filepath.Join(s.Root, "prompts") }
+
+// RunDir holds everything runepost writes while it works: state, locks, tasks,
+// the archive and the controller's scratch files. It is the only part of
+// .runepost/ that is excluded from git and never tracked; config.yaml, flows/,
+// prompts/ and worktree-setup.sh can be committed.
+func (s *Store) RunDir() string               { return filepath.Join(s.Root, "run") }
+func (s *Store) StateDir() string             { return filepath.Join(s.RunDir(), "state") }
+func (s *Store) LocksDir() string             { return filepath.Join(s.RunDir(), "locks") }
+func (s *Store) TasksDir() string             { return filepath.Join(s.RunDir(), "tasks") }
+func (s *Store) ArchiveDir() string           { return filepath.Join(s.RunDir(), "archive") }
+func (s *Store) ControllerDir() string        { return filepath.Join(s.RunDir(), "controller") }
 func (s *Store) TaskFile(ref string) string   { return filepath.Join(s.TasksDir(), ref+".md") }
 func (s *Store) TaskDir(ref string) string    { return filepath.Join(s.TasksDir(), ref) }
 func (s *Store) HistoryDir(ref string) string { return filepath.Join(s.TaskDir(ref), "history") }
@@ -68,6 +74,34 @@ func (s *Store) AttachmentsDir(ref string) string {
 	return filepath.Join(s.TaskDir(ref), "attachments")
 }
 func (s *Store) WorkDir(ref string) string { return filepath.Join(s.TaskDir(ref), "work") }
+
+// legacyRunDirs are the folders older versions kept directly in .runepost/.
+var legacyRunDirs = []string{"state", "locks", "tasks", "archive", "controller"}
+
+// Migrate moves the runtime folders of an older layout (.runepost/tasks, ...)
+// into .runepost/run/. It never overwrites anything already in run/ and does
+// nothing when there is nothing to move. It returns what it moved.
+func (s *Store) Migrate() ([]string, error) {
+	var moved []string
+	for _, d := range legacyRunDirs {
+		old := filepath.Join(s.Root, d)
+		if _, err := os.Stat(old); err != nil {
+			continue
+		}
+		dst := filepath.Join(s.RunDir(), d)
+		if _, err := os.Stat(dst); err == nil {
+			continue // both exist: keep the new one, leave the old for the user
+		}
+		if err := os.MkdirAll(s.RunDir(), 0o755); err != nil {
+			return moved, err
+		}
+		if err := os.Rename(old, dst); err != nil {
+			return moved, err
+		}
+		moved = append(moved, d)
+	}
+	return moved, nil
+}
 
 // History file name: {step}.{turn}{suffix}, suffix like ".md", ".p.md".
 func (s *Store) HistoryFile(ref, step string, turn int, suffix string) string {

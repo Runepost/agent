@@ -108,10 +108,25 @@ func run(args []string) int {
 	return 0
 }
 
+// migrate moves the runtime folders of an older layout into .runepost/run/.
+func migrate(st *store.Store) error {
+	moved, err := st.Migrate()
+	if err != nil {
+		return fmt.Errorf("move runtime files into %s: %w", st.RunDir(), err)
+	}
+	if len(moved) > 0 {
+		fmt.Fprintf(os.Stderr, "runepost: moved %s into %s\n", strings.Join(moved, ", "), st.RunDir())
+	}
+	return nil
+}
+
 func loadAll(wd string) (*store.Store, *config.Config, []*flow.Flow, error) {
 	st := store.New(wd)
 	if _, err := os.Stat(st.Root); err != nil {
 		return st, nil, nil, fmt.Errorf("%s not found: run `runepost init` first", st.Root)
+	}
+	if err := migrate(st); err != nil {
+		return st, nil, nil, err
 	}
 	cfg, err := config.Load(wd, st.Root)
 	if err != nil {
@@ -175,7 +190,7 @@ func cmdRun(wd string, watch bool) error {
 	log := newLogger(cfg, true)
 	rl, _, err := lock.Acquire(st.LocksDir(), "run", cfg.LockTTL.D())
 	if err != nil {
-		return errors.New("another runepost runs in this workdir (locks/run.lock)")
+		return errors.New("another runepost runs in this workdir (run/locks/run.lock)")
 	}
 	defer rl.Release()
 	eng, err := engine.New(engine.Deps{Workdir: wd, Cfg: cfg, Flows: flows, Sources: []source.Source{src},
@@ -308,6 +323,9 @@ func cmdStatus(wd string) error {
 	if _, err := os.Stat(st.Root); err != nil {
 		return fmt.Errorf("%s not found: run `runepost init` first", st.Root)
 	}
+	if err := migrate(st); err != nil {
+		return err
+	}
 	tasks, err := engine.Tasks(st)
 	if err != nil {
 		return err
@@ -367,6 +385,9 @@ func cmdStatus(wd string) error {
 
 func cmdUnlock(wd, name string) error {
 	st := store.New(wd)
+	if err := migrate(st); err != nil {
+		return err
+	}
 	for _, n := range []string{name, "task-" + name, "worktree-" + name} {
 		if err := lock.Clear(st.LocksDir(), n); err == nil {
 			fmt.Println("cleared", n)

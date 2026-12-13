@@ -36,20 +36,73 @@ func TestExcludeCheckAndFix(t *testing.T) {
 		t.Fatal(err)
 	}
 	b, _ := os.ReadFile(filepath.Join(d, ".git", "info", "exclude"))
-	if strings.Count(string(b), ExcludeLine) != 1 {
-		t.Fatalf("exclude = %q", b)
+	for _, l := range ExcludeLines {
+		if strings.Count(string(b), l+"\n") != 1 {
+			t.Fatalf("exclude = %q", b)
+		}
+	}
+	if strings.Contains(string(b), "\n/.runepost/\n") || strings.HasPrefix(string(b), "/.runepost/\n") {
+		t.Fatalf("the whole folder must not be excluded: %q", b)
 	}
 }
 
-func TestTrackedRunepostFailsTheCheck(t *testing.T) {
+func TestTrackedRuntimeStateFailsTheCheck(t *testing.T) {
+	ctx := context.Background()
+	for _, path := range []string{".runepost/run/x", ".runepost/config.local.yaml"} {
+		d := repo(t)
+		FixExclude(ctx, d)
+		os.MkdirAll(filepath.Dir(filepath.Join(d, path)), 0o755)
+		os.WriteFile(filepath.Join(d, path), []byte("x"), 0o644)
+		Run(ctx, d, "add", "-f", path)
+		if err := CheckExclude(ctx, d); err == nil || !strings.Contains(err.Error(), "tracked") {
+			t.Fatalf("%s: got %v", path, err)
+		}
+	}
+}
+
+// The point of the narrow rule: config, flows and prompts can be committed.
+func TestConfigFlowsAndPromptsMayBeTracked(t *testing.T) {
 	ctx := context.Background()
 	d := repo(t)
 	FixExclude(ctx, d)
-	os.MkdirAll(filepath.Join(d, ".runepost"), 0o755)
-	os.WriteFile(filepath.Join(d, ".runepost", "x"), []byte("x"), 0o644)
-	Run(ctx, d, "add", "-f", ".runepost/x")
-	if err := CheckExclude(ctx, d); err == nil || !strings.Contains(err.Error(), "tracked") {
-		t.Fatalf("got %v", err)
+	for _, f := range []string{"config.yaml", "flows/a.yaml", "prompts/a.md", "worktree-setup.sh"} {
+		p := filepath.Join(d, ".runepost", f)
+		os.MkdirAll(filepath.Dir(p), 0o755)
+		os.WriteFile(p, []byte("x"), 0o644)
+	}
+	if _, err := Run(ctx, d, "add", ".runepost"); err != nil { // no -f: they are not ignored
+		t.Fatalf("config files must be addable: %v", err)
+	}
+	if err := CheckExclude(ctx, d); err != nil {
+		t.Fatalf("tracked config/flows/prompts must pass: %v", err)
+	}
+	// ...while runtime state stays ignored.
+	os.MkdirAll(filepath.Join(d, ".runepost", "run", "tasks"), 0o755)
+	os.WriteFile(filepath.Join(d, ".runepost", "run", "tasks", "T.md"), []byte("x"), 0o644)
+	os.WriteFile(filepath.Join(d, ".runepost", "config.local.yaml"), []byte("x"), 0o644)
+	Run(ctx, d, "add", ".runepost")
+	out, _ := Run(ctx, d, "ls-files", ".runepost")
+	if strings.Contains(out, "run/") || strings.Contains(out, "config.local.yaml") {
+		t.Fatalf("runtime state/local config must stay untracked, tracked: %s", out)
+	}
+}
+
+func TestLegacyExcludeLineIsAcceptedAndFixReplacesIt(t *testing.T) {
+	ctx := context.Background()
+	d := repo(t)
+	ex := filepath.Join(d, ".git", "info", "exclude")
+	os.MkdirAll(filepath.Dir(ex), 0o755)
+	os.WriteFile(ex, []byte("*.swp\n/.runepost/\n"), 0o644)
+	if err := CheckExclude(ctx, d); err != nil {
+		t.Fatalf("an existing setup must keep working: %v", err)
+	}
+	if err := FixExclude(ctx, d); err != nil {
+		t.Fatal(err)
+	}
+	b, _ := os.ReadFile(ex)
+	if strings.Contains(string(b), "\n/.runepost/\n") || !strings.Contains(string(b), "*.swp") ||
+		!strings.Contains(string(b), "/.runepost/run/") || !strings.Contains(string(b), "/.runepost/config.local.yaml") {
+		t.Fatalf("exclude = %q", b)
 	}
 }
 
