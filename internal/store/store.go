@@ -49,7 +49,13 @@ type State struct {
 
 func (s State) Ref() string { return s.Prefix + "-" + s.ID }
 
-type Store struct{ Root string } // the .runepost directory
+type Store struct {
+	Root string // the .runepost directory
+	// OnLog sees every line written to a task's Log section (the daemon
+	// mirrors them to its own log); OnLogError sees a line that could not be written.
+	OnLog      func(ref, step string, turn int, event string, kv []string)
+	OnLogError func(ref string, err error)
+}
 
 func New(workdir string) *Store { return &Store{Root: filepath.Join(workdir, ".runepost")} }
 
@@ -217,12 +223,20 @@ func (s *Store) Log(ref, step string, turn int, event string, kv ...string) {
 		line += " | " + strings.Join(kv, " ")
 	}
 	line = strings.NewReplacer("\n", " ", "\r", " ").Replace(line) + "\n"
+	if s.OnLog != nil {
+		s.OnLog(ref, step, turn, event, kv)
+	}
 	f, err := os.OpenFile(s.TaskFile(ref), os.O_APPEND|os.O_WRONLY, 0o644)
 	if err != nil {
+		if s.OnLogError != nil {
+			s.OnLogError(ref, err)
+		}
 		return
 	}
 	defer f.Close()
-	f.WriteString(line)
+	if _, err := f.WriteString(line); err != nil && s.OnLogError != nil {
+		s.OnLogError(ref, err)
+	}
 }
 
 // KV formats a log detail.

@@ -54,6 +54,7 @@ func (e *Engine) runCommand(ctx context.Context, rc *runCtx) stepResult {
 	if code == 0 {
 		return stepResult{}
 	}
+	e.log.Warn("command failed", "task", rc.ref, "step", step.ID, "command", step.Command, "exit", code, "output", e.absHistory(rc, ".r.md"))
 	return stepResult{failed: true, exit: code, failTail: tailOf(e.absHistory(rc, ".r.md"), MaxFailureTail)}
 }
 
@@ -142,7 +143,6 @@ func (e *Engine) apply(ctx context.Context, rc *runCtx, d decision) (canFinish b
 	warn := func(what string, err error) {
 		if err != nil {
 			failed = true
-			e.log.Error(what, "task", ref, "err", err)
 			logf("error", "source="+what, "err="+oneLine(err.Error()))
 		}
 	}

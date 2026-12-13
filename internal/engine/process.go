@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"log/slog"
 	"os"
 	"path/filepath"
 	"strings"
@@ -60,7 +61,11 @@ func (e *Engine) consider(ctx context.Context, ref string) bool {
 		}
 	}()
 	st, err := e.st.Load(ref)
-	if err != nil || st.State == store.Done {
+	if err != nil {
+		e.note(ref, slog.LevelError, "cannot load task file", "err", err)
+		return false
+	}
+	if st.State == store.Done {
 		return false
 	}
 	src, f := e.source(st.Source), e.flowByName(st.Flow)
@@ -84,6 +89,7 @@ func (e *Engine) consider(ctx context.Context, ref string) bool {
 			st.State = store.WaitingUser
 			e.save(st)
 		}
+		e.note(ref, slog.LevelInfo, "waiting for you", "step", st.Step, "marker", e.d.Cfg.TurnValue())
 		return false
 	}
 	if st.State == store.WaitingUser || st.State == store.Failed {
@@ -100,6 +106,8 @@ func (e *Engine) consider(ctx context.Context, ref string) bool {
 	}
 	idx := f.ByLabel(t.Step, src.Name(), fm)
 	if idx < 0 {
+		e.note(ref, slog.LevelWarn, "status label is not a step of the flow, leaving the task alone",
+			"flow", f.Name, "status", t.Step, "steps", strings.Join(e.stepIDs(f), ","))
 		return false // a status outside the flow: the user's
 	}
 	rc := &runCtx{src: src, f: f, idx: idx, step: f.Steps[idx], st: st, ref: ref, t: t, lk: lk, held: map[string]bool{}}
@@ -114,6 +122,8 @@ func (e *Engine) consider(ctx context.Context, ref string) bool {
 	}
 	if rc.step.Builtin == "" {
 		if !e.reserveHarness(rc) {
+			e.note(ref, slog.LevelInfo, "queued: every harness of the step is busy or in a usage-limit window",
+				"step", rc.step.ID, "agents", strings.Join(rc.step.Agent, ","))
 			return false // all harnesses limited or busy: stays queued
 		}
 	}
@@ -123,10 +133,17 @@ func (e *Engine) consider(ctx context.Context, ref string) bool {
 			e.failTask(ctx, rc, fmt.Sprintf("branch %s already exists, so runepost will not create it", st.Branch))
 			return false
 		}
+		if kind == "persistent" && len(e.pool.Persistent) == 0 || kind == "volatile" && e.pool.Volatile == 0 {
+			e.dropAll(rc)
+			e.failTask(ctx, rc, fmt.Sprintf("step %s needs a %s worktree but worktrees.%s is empty in the config", rc.step.ID, kind, kind))
+			return false
+		}
 		wt, err := e.pool.Claim(ctx, kind == "persistent", st.ID, st.Branch)
 		if err != nil {
 			e.dropAll(rc)
-			if !errors.Is(err, worktree.ErrNoneFree) {
+			if errors.Is(err, worktree.ErrNoneFree) {
+				e.note(ref, slog.LevelInfo, "queued: every "+kind+" worktree is in use", "step", rc.step.ID)
+			} else {
 				e.log.Error("claim worktree", "task", ref, "err", err)
 				e.failTask(ctx, rc, "could not claim a worktree: "+err.Error())
 			}
@@ -136,6 +153,7 @@ func (e *Engine) consider(ctx context.Context, ref string) bool {
 		st.BranchCreated = true
 	}
 	started = true
+	e.settled(ref)
 	e.mu.Lock()
 	e.running[ref] = true
 	e.mu.Unlock()
@@ -208,6 +226,7 @@ func (e *Engine) reserveHarness(rc *runCtx) bool {
 	for _, a := range rc.step.Agent {
 		def, err := config.ParseDef(a)
 		if err != nil {
+			e.note(rc.ref, slog.LevelError, "bad agent definition", "agent", a, "err", err)
 			continue
 		}
 		if _, blocked := e.hs.BlockedUntil(def.Harness, e.d.Now()); blocked {
@@ -313,6 +332,7 @@ func (e *Engine) execute(ctx context.Context, rc *runCtx) {
 		}
 	}
 	if gitErr != nil {
+		e.log.Error("commit or worktree release failed", "task", ref, "step", step.ID, "err", gitErr)
 		d = decision{kind: "park", state: store.Failed, reason: "git",
 			comment: fmt.Sprintf("Step %s could not be committed or its worktree released cleanly: %v. The worktree was kept.", step.ID, gitErr)}
 	}

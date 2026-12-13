@@ -198,3 +198,22 @@ steps:
 		t.Fatalf("a.txt = %q", got)
 	}
 }
+
+func TestPersistentStepWithoutPersistentWorktreesIsAnError(t *testing.T) {
+	e := newEnv(t, `
+name: feature
+done: {clickup: Done}
+steps:
+  - {id: implement, status: {clickup: Implement}, agent: [claude/implement], worktree: persistent}
+`, true)
+	e.eng.pool.Persistent = nil
+	e.src.Add("1", "Nowhere", "")
+	e.run.fn = func(string, int, func(string, map[string]any) (string, bool)) harness.Result {
+		t.Error("agent must not run")
+		return harness.Result{}
+	}
+	e.pass(t)
+	if !e.src.Tasks["1"].Marker || !strings.Contains(strings.Join(e.src.Posted["1"], ""), "worktrees.persistent is empty") {
+		t.Fatalf("want marker + reason, got marker=%v posted=%v", e.src.Tasks["1"].Marker, e.src.Posted["1"])
+	}
+}

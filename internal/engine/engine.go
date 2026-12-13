@@ -56,8 +56,9 @@ type Engine struct {
 	log  *slog.Logger
 
 	mu      sync.Mutex
-	running map[string]bool // task refs with a step in flight
-	use     map[string]int  // harness -> runs in flight
+	running map[string]bool   // task refs with a step in flight
+	use     map[string]int    // harness -> runs in flight
+	noted   map[string]string // task -> last waiting note logged
 	wake    chan struct{}
 	wg      sync.WaitGroup
 }
@@ -79,7 +80,9 @@ func New(d Deps) (*Engine, error) {
 	}
 	e := &Engine{d: d, st: st, mcp: srv, log: d.Log,
 		hs:      state.Open(filepath.Join(st.StateDir(), "harness.json")),
-		running: map[string]bool{}, use: map[string]int{}, wake: make(chan struct{}, 1)}
+		running: map[string]bool{}, use: map[string]int{}, noted: map[string]string{}, wake: make(chan struct{}, 1)}
+	e.st.OnLog = e.mirror
+	e.st.OnLogError = func(ref string, err error) { e.log.Error("write task log", "task", ref, "err", err) }
 	e.pool = &worktree.Pool{
 		Workdir: d.Workdir, Dir: d.Cfg.WorktreesPath(d.Workdir), Base: d.Cfg.Repo.BaseBranch,
 		ParkingPrefix: d.Cfg.Repo.ParkingPrefix, Persistent: d.Cfg.Worktrees.Persistent,
@@ -90,6 +93,62 @@ func New(d Deps) (*Engine, error) {
 }
 
 func (e *Engine) Close() { e.mcp.Close() }
+
+// mirror copies a task-log line to the daemon log, so `docker logs` shows what
+// happened to every task, failures at warn or error level.
+func (e *Engine) mirror(ref, step string, turn int, event string, kv []string) {
+	level := slog.LevelInfo
+	switch event {
+	case "error":
+		level = slog.LevelError
+	case "retry", "lock-cleared":
+		level = slog.LevelWarn
+	case "parked":
+		level = slog.LevelWarn
+		for _, p := range kv {
+			if p == "reason=approval" || p == "reason=request_user" {
+				level = slog.LevelInfo
+			}
+		}
+	case "step-end":
+		for _, p := range kv {
+			if v, ok := strings.CutPrefix(p, "exit="); ok && v != "0" {
+				level = slog.LevelWarn
+			}
+		}
+	}
+	args := []any{"task", ref}
+	if step != "" {
+		args = append(args, "step", fmt.Sprintf("%s.%d", step, turn))
+	}
+	for _, p := range kv {
+		if k, v, ok := strings.Cut(p, "="); ok && !strings.ContainsAny(k, " \t") {
+			args = append(args, k, v)
+		} else {
+			args = append(args, "detail", p)
+		}
+	}
+	e.log.Log(context.Background(), level, event, args...)
+}
+
+// note logs a waiting or skipped state once per change, not on every poll.
+func (e *Engine) note(ref string, level slog.Level, msg string, args ...any) {
+	key := msg + fmt.Sprint(args...)
+	e.mu.Lock()
+	same := e.noted[ref] == key
+	e.noted[ref] = key
+	e.mu.Unlock()
+	if !same {
+		e.log.Log(context.Background(), level, msg, append([]any{"task", ref}, args...)...)
+	}
+}
+
+// settled forgets the last note of a task that moves on.
+func (e *Engine) settled(ref string) {
+	e.mu.Lock()
+	delete(e.noted, ref)
+	e.mu.Unlock()
+}
 
 func (e *Engine) fieldMode(src source.Source) bool { return src.FieldMode() }
 
