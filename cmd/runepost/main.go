@@ -40,6 +40,9 @@ commands:
   run [--watch]              one pass, or loop every poll-interval
   status                     tasks, steps, worktrees, locks, harness usage state
   unlock <task-or-worktree>  clear a stale lock by hand
+  probe [--timeout 3m] <harness/agent/model>
+                             run that agent the way a step does and check it can
+                             call runepost's MCP server (posts nothing)
   version                    print the build version
 `
 
@@ -93,6 +96,14 @@ func run(args []string) int {
 			return 2
 		}
 		err = cmdUnlock(wd, cargs[0])
+	case "probe":
+		fs := flag.NewFlagSet("probe", flag.ContinueOnError)
+		timeout := fs.Duration("timeout", 3*time.Minute, "give up after this long")
+		if err = fs.Parse(cargs); err != nil || fs.NArg() != 1 {
+			fmt.Fprintln(os.Stderr, "usage: runepost probe [--timeout 3m] <harness/agent/model>")
+			return 2
+		}
+		err = cmdProbe(wd, fs.Arg(0), *timeout)
 	case "version", "--version":
 		fmt.Println("runepost", version)
 	case "help", "-h", "--help":

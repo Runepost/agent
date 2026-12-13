@@ -25,7 +25,7 @@ runepost run                  # one pass
 runepost run --watch          # keep polling
 ```
 
-`runepost status` shows tasks, locks and harness usage state; `runepost unlock <task-or-worktree>` clears a stale lock. Runepost commits to the task branch and never pushes.
+`runepost status` shows tasks, locks and harness usage state; `runepost unlock <task-or-worktree>` clears a stale lock. `runepost probe <harness/agent/model>` runs that agent the way a step does and checks it can call runepost's MCP server, which runepost attaches to every run by itself (claude and copilot get a per-run MCP config file, opencode gets `OPENCODE_CONFIG_CONTENT`); it posts nothing. Runepost commits to the task branch and never pushes.
 
 See [docs/quickstart.md](docs/quickstart.md) for a first task end to end.
 
