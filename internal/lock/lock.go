@@ -37,12 +37,19 @@ func Read(path string) (Info, error) {
 	return i, json.Unmarshal(b, &i)
 }
 
-// Stale: no heartbeat for ttl, or its pid is dead on this host.
+var processStart = time.Now()
+
+// Stale: no heartbeat for ttl, its pid is dead on this host, or it carries our
+// own pid but predates this process. The last happens in a container, where a
+// restarted runepost gets the same pid as the one that was killed.
 func Stale(i Info, ttl time.Duration, now time.Time) bool {
 	if now.Sub(i.Heartbeat) > ttl {
 		return true
 	}
 	host, _ := os.Hostname()
+	if i.Host == host && i.PID == os.Getpid() && i.Started.Before(processStart) {
+		return true
+	}
 	if i.Host == host && i.PID > 0 && !alive(i.PID) {
 		return true
 	}
