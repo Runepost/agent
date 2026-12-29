@@ -173,7 +173,8 @@ func Load(workdir, runepostDir string) (*Config, error) {
 	}
 	merged := merge(base, local)
 	machine, _ := merged["machine-name"].(string)
-	if machine == "" {
+	// older sample configs set ${HOSTNAME}, which was never expanded
+	if machine == "" || machine == "${HOSTNAME}" {
 		h, _ := os.Hostname()
 		machine = strings.ToLower(strings.TrimSuffix(h, ".local"))
 	}

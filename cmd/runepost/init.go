@@ -10,7 +10,8 @@ import (
 	"github.com/runepost/agent/internal/store"
 )
 
-const sampleConfig = `machine-name: ` + "${HOSTNAME}" + `   # also the default machine tag value; compared case-insensitively
+const sampleConfig = `# machine-name: my-machine   # default: the host name; also the default machine tag value, compared case-insensitively
+                             # set it in a container, where the host name changes with every new container
 
 sources:
   clickup:
