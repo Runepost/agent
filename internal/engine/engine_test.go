@@ -30,6 +30,8 @@ type fakeRunner struct {
 	dirs    map[string]string
 	fn      func(step string, turn int, call func(tool string, args map[string]any) (string, bool)) harness.Result
 	turns   map[string]int
+	// hook, if set, runs first; a non-nil result ends the run with it
+	hook func(context.Context) *harness.Result
 }
 
 func (r *fakeRunner) Run(ctx context.Context, req harness.Request) harness.Result {
@@ -46,6 +48,11 @@ func (r *fakeRunner) Run(ctx context.Context, req harness.Request) harness.Resul
 	r.prompts[base] = req.Prompt
 	r.dirs[base] = req.Dir
 	r.mu.Unlock()
+	if r.hook != nil {
+		if res := r.hook(ctx); res != nil {
+			return *res
+		}
+	}
 	call := func(tool string, args map[string]any) (string, bool) {
 		text, isErr, err := mcp.CallTool(ctx, req.MCP.URL, req.MCP.Token, tool, args)
 		if err != nil {

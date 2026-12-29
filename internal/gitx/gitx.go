@@ -8,11 +8,15 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"syscall"
 )
 
 // Run executes git in dir and returns trimmed combined output.
 func Run(ctx context.Context, dir string, args ...string) (string, error) {
 	cmd := exec.CommandContext(ctx, "git", append([]string{"-C", dir}, args...)...)
+	// its own process group: Ctrl-C on runepost must not interrupt a commit
+	// of a step that is still finishing
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
 	out, err := cmd.CombinedOutput()
 	s := strings.TrimSpace(string(out))
 	if err != nil {
@@ -160,6 +164,11 @@ func CommitAll(ctx context.Context, dir, msg string) (bool, error) {
 	return true, nil
 }
 
+// AbortRebase undoes a rebase in progress; without one it does nothing.
+func AbortRebase(ctx context.Context, dir string) {
+	Run(ctx, dir, "rebase", "--abort")
+}
+
 // Rebase runs git rebase onto base. On conflict it returns the conflicting
 // files and aborts the rebase, leaving the branch as it was.
 func Rebase(ctx context.Context, dir, base string) (conflicts []string, err error) {
@@ -173,7 +182,7 @@ func Rebase(ctx context.Context, dir, base string) (conflicts []string, err erro
 			conflicts = append(conflicts, l)
 		}
 	}
-	Run(ctx, dir, "rebase", "--abort")
+	AbortRebase(context.WithoutCancel(ctx), dir)
 	if len(conflicts) == 0 {
 		return nil, err
 	}

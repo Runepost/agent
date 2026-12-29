@@ -8,6 +8,7 @@ import (
 	"errors"
 	"flag"
 	"fmt"
+	"io"
 	"log/slog"
 	"os"
 	"os/exec"
@@ -15,6 +16,7 @@ import (
 	"path/filepath"
 	"sort"
 	"strings"
+	"sync/atomic"
 	"syscall"
 	"time"
 
@@ -147,7 +149,8 @@ func loadAll(wd string) (*store.Store, *config.Config, []*flow.Flow, error) {
 	return st, cfg, flows, err
 }
 
-func newLogger(cfg *config.Config, alsoStderr bool) *slog.Logger {
+// newLogger writes to stderr, where `docker logs` reads, and to log.file.
+func newLogger(cfg *config.Config) *slog.Logger {
 	level := slog.LevelInfo
 	switch strings.ToLower(cfg.Log.Level) {
 	case "debug":
@@ -157,15 +160,20 @@ func newLogger(cfg *config.Config, alsoStderr bool) *slog.Logger {
 	case "error":
 		level = slog.LevelError
 	}
-	opts := &slog.HandlerOptions{Level: level}
+	var out io.Writer = os.Stderr
 	if cfg.Log.File != "" {
-		if err := os.MkdirAll(filepath.Dir(cfg.Log.File), 0o755); err == nil {
-			if f, err := os.OpenFile(cfg.Log.File, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o644); err == nil {
-				return slog.New(slog.NewTextHandler(f, opts))
-			}
+		err := os.MkdirAll(filepath.Dir(cfg.Log.File), 0o755)
+		var f *os.File
+		if err == nil {
+			f, err = os.OpenFile(cfg.Log.File, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o644)
+		}
+		if err == nil {
+			out = io.MultiWriter(os.Stderr, f)
+		} else {
+			fmt.Fprintln(os.Stderr, "runepost: no log file, logging to stderr only:", err)
 		}
 	}
-	return slog.New(slog.NewTextHandler(os.Stderr, opts))
+	return slog.New(slog.NewTextHandler(out, &slog.HandlerOptions{Level: level}))
 }
 
 func newSource(cfg *config.Config) (source.Source, error) {
@@ -180,44 +188,108 @@ func newSource(cfg *config.Config) (source.Source, error) {
 	return clickup.New(clickup.Options{Cfg: *cfg.Sources.ClickUp, Token: tok}), nil
 }
 
+// How often `run --watch` retries a setup that fails, and how often it repeats
+// an unchanged error so it stays visible in a tail of the log.
+var (
+	setupRetry  = 10 * time.Second
+	setupRemind = 10 * time.Minute
+)
+
+// cmdRun does one pass, or with watch keeps running. A watching runepost is a
+// container entrypoint: it does not exit when something is missing or broken,
+// it logs what is needed and tries again, so a restart loop is never the way a
+// user finds out.
 func cmdRun(wd string, watch bool) error {
+	// The first signal stops new steps, the second one aborts the running ones.
+	ctx, stop := context.WithCancel(context.Background())
+	defer stop()
+	abortCtx, abort := context.WithCancel(context.Background())
+	defer abort()
+	var current atomic.Pointer[slog.Logger]
+	current.Store(slog.New(slog.NewTextHandler(os.Stderr, nil)))
+	signals := make(chan os.Signal, 2)
+	signal.Notify(signals, os.Interrupt, syscall.SIGTERM)
+	defer signal.Stop(signals)
+	go func() {
+		<-signals
+		current.Load().Info("stopping: waiting for running steps to finish, signal again to abort them")
+		stop()
+		<-signals
+		current.Load().Warn("aborting running steps")
+		abort()
+	}()
+
+	var lastErr string
+	var lastLogged time.Time
+	for {
+		r, err := setupRun(wd, abortCtx)
+		if err == nil {
+			defer r.close()
+			current.Store(r.log)
+			r.log.Info("startup", "workdir", wd, "watch", watch, "machine", r.machine)
+			if err = r.eng.Run(ctx, watch); errors.Is(err, context.Canceled) {
+				return nil
+			}
+			return err
+		}
+		if !watch {
+			return err
+		}
+		if msg := err.Error(); msg != lastErr || time.Since(lastLogged) >= setupRemind {
+			current.Load().Error("cannot start, fix this and runepost carries on by itself", "err", msg, "retry-every", setupRetry)
+			lastErr, lastLogged = msg, time.Now()
+		}
+		select {
+		case <-ctx.Done():
+			return nil
+		case <-time.After(setupRetry):
+		}
+	}
+}
+
+type runSetup struct {
+	eng     *engine.Engine
+	log     *slog.Logger
+	machine string
+	close   func()
+}
+
+// setupRun checks everything a run needs and takes the run lock.
+func setupRun(wd string, abort context.Context) (*runSetup, error) {
 	st, cfg, flows, err := loadAll(wd)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	if errs := flow.Validate(flows, cfg.SourceName(), cfg.FieldMode()); len(errs) > 0 {
-		return errs[0]
+		return nil, errs[0]
 	}
 	if cfg.MCP.Transport != "http" {
-		return fmt.Errorf("mcp.transport %q is not implemented yet, use http", cfg.MCP.Transport)
+		return nil, fmt.Errorf("mcp.transport %q is not implemented yet, use http", cfg.MCP.Transport)
 	}
 	if err := gitx.CheckExclude(context.Background(), wd); err != nil {
-		return err
+		return nil, err
 	}
 	src, err := newSource(cfg)
 	if err != nil {
-		return err
+		return nil, err
 	}
-	log := newLogger(cfg, true)
 	rl, _, err := lock.Acquire(st.LocksDir(), "run", cfg.LockTTL.D())
-	if err != nil {
-		return errors.New("another runepost runs in this workdir (run/locks/run.lock)")
+	if errors.Is(err, lock.ErrHeld) {
+		return nil, errors.New("another runepost runs in this workdir (run/locks/run.lock)")
+	} else if err != nil {
+		return nil, fmt.Errorf("run lock: %w", err)
 	}
-	defer rl.Release()
-	eng, err := engine.New(engine.Deps{Workdir: wd, Cfg: cfg, Flows: flows, Sources: []source.Source{src},
+	log := newLogger(cfg)
+	eng, err := engine.New(engine.Deps{Abort: abort, Workdir: wd, Cfg: cfg, Flows: flows, Sources: []source.Source{src},
 		Runner: harness.Exec{}, Log: log, SecretEnv: []string{cfg.TokenEnv()}})
 	if err != nil {
-		return err
+		rl.Release()
+		return nil, err
 	}
-	defer eng.Close()
-	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
-	defer stop()
-	log.Info("startup", "workdir", wd, "watch", watch, "machine", cfg.MachineName)
-	err = eng.Run(ctx, watch)
-	if errors.Is(err, context.Canceled) {
-		return nil
-	}
-	return err
+	return &runSetup{eng: eng, log: log, machine: cfg.MachineName, close: func() {
+		eng.Close()
+		rl.Release()
+	}}, nil
 }
 
 func cmdValidate(wd string, fix bool) error {

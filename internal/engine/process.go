@@ -128,7 +128,7 @@ func (e *Engine) consider(ctx context.Context, ref string) bool {
 		}
 	}
 	if kind := f.WorktreeKind(idx); kind != "none" {
-		if !st.BranchCreated && gitx.BranchExists(ctx, e.d.Workdir, st.Branch) {
+		if !st.BranchCreated && gitx.BranchExists(e.d.Abort, e.d.Workdir, st.Branch) {
 			e.dropAll(rc)
 			e.failTask(ctx, rc, fmt.Sprintf("branch %s already exists, so runepost will not create it", st.Branch))
 			return false
@@ -138,9 +138,12 @@ func (e *Engine) consider(ctx context.Context, ref string) bool {
 			e.failTask(ctx, rc, fmt.Sprintf("step %s needs a %s worktree but worktrees.%s is empty in the config", rc.step.ID, kind, kind))
 			return false
 		}
-		wt, err := e.pool.Claim(ctx, kind == "persistent", st.ID, st.Branch)
+		wt, err := e.pool.Claim(e.d.Abort, kind == "persistent", st.ID, st.Branch)
 		if err != nil {
 			e.dropAll(rc)
+			if e.d.Abort.Err() != nil {
+				return false // aborted, not broken: stays queued
+			}
 			if errors.Is(err, worktree.ErrNoneFree) {
 				e.note(ref, slog.LevelInfo, "queued: every "+kind+" worktree is in use", "step", rc.step.ID)
 			} else {
@@ -158,7 +161,8 @@ func (e *Engine) consider(ctx context.Context, ref string) bool {
 	e.running[ref] = true
 	e.mu.Unlock()
 	e.wg.Add(1)
-	go e.execute(ctx, rc)
+	// a started step outlives ctx: only Abort interrupts it
+	go e.execute(e.d.Abort, rc)
 	return true
 }
 
@@ -308,7 +312,9 @@ func (e *Engine) execute(ctx context.Context, rc *runCtx) {
 			os.Remove(e.st.HistoryFile(ref, step.ID, rc.turn, suf))
 		}
 		st.State, st.Worktree = store.Queued, ""
-		e.releaseWorktree(cctx, rc)
+		if err := e.keepPartialWork(cctx, rc); err != nil {
+			e.log.Error("keep partial work: the worktree was kept", "task", ref, "step", step.ID, "err", err)
+		}
 		e.save(st)
 		reason := "usage-limit"
 		if ctx.Err() != nil {
@@ -347,6 +353,20 @@ func (e *Engine) execute(ctx context.Context, rc *runCtx) {
 			e.log.Error("finish", "task", ref, "err", err)
 		}
 	}
+}
+
+// keepPartialWork commits what an interrupted step left in its worktree to the
+// task branch and releases the worktree, so the next run can check it out.
+func (e *Engine) keepPartialWork(ctx context.Context, rc *runCtx) error {
+	if rc.wt == nil {
+		return nil
+	}
+	gitx.AbortRebase(ctx, rc.wt.Path) // never commit a half-done rebase
+	_, err := gitx.CommitAll(ctx, rc.wt.Path, fmt.Sprintf("runepost(%s): %s turn %d (interrupted)", rc.ref, rc.step.ID, rc.turn))
+	if rerr := e.releaseWorktree(ctx, rc); err == nil {
+		err = rerr
+	}
+	return err
 }
 
 func orNone(s string) string {

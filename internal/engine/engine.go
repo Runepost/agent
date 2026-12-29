@@ -45,6 +45,10 @@ type Deps struct {
 	SecretEnv    []string
 	RetryBackoff time.Duration // base of the exponential backoff, default 10s
 	Now          func() time.Time
+
+	// Abort, once cancelled, kills the steps in flight; they are queued again.
+	// Cancelling the context of Run only stops new steps. nil: never abort.
+	Abort context.Context
 }
 
 type Engine struct {
@@ -69,6 +73,9 @@ func New(d Deps) (*Engine, error) {
 	}
 	if d.Now == nil {
 		d.Now = time.Now
+	}
+	if d.Abort == nil {
+		d.Abort = context.Background()
 	}
 	if d.RetryBackoff == 0 {
 		d.RetryBackoff = 10 * time.Second
@@ -196,7 +203,8 @@ func (e *Engine) poke() {
 }
 
 // Run does one pass (watch=false): pick up ready work, process until nothing
-// is runnable, return. With watch it keeps polling.
+// is runnable, return. With watch it keeps polling. Cancelling ctx starts no
+// more steps and returns once the running ones have finished (see Deps.Abort).
 func (e *Engine) Run(ctx context.Context, watch bool) error {
 	defer e.wg.Wait()
 	for {

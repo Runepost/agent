@@ -11,6 +11,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"syscall"
 	"time"
 
 	"github.com/runepost/agent/internal/gitx"
@@ -142,6 +143,9 @@ func (p *Pool) setup(ctx context.Context, wt *WT, taskID, branch string, port in
 		return nil
 	}
 	cmd := exec.CommandContext(ctx, "sh", p.SetupScript)
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true} // see gitx.Run
+	cmd.Cancel = func() error { return syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL) }
+	cmd.WaitDelay = 5 * time.Second
 	cmd.Dir = wt.Path
 	cmd.Env = append(os.Environ(), "WORKTREE_PATH="+wt.Path, "TASK_BRANCH="+branch, "TASK_ID="+taskID, "PORT="+strconv.Itoa(port))
 	if out, err := cmd.CombinedOutput(); err != nil {

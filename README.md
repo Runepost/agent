@@ -25,6 +25,10 @@ runepost run                  # one pass
 runepost run --watch          # keep polling
 ```
 
+`run --watch` is safe as a container entrypoint: when config, token, flows or anything else it needs is missing or broken, it does not exit. It logs what is wrong and retries every 10s, so fixing the files is enough (a changed environment variable still needs a new container). Without `--watch`, `run` fails right away. The log goes to stderr (`docker logs`) and to `log.file`.
+
+On SIGTERM or Ctrl-C `run` starts no more steps, waits for the running ones to finish and exits. A second signal aborts them; they are queued again without using up a turn, and their uncommitted changes are committed to the task branch.
+
 `runepost status` shows tasks, locks and harness usage state; `runepost unlock <task-or-worktree>` clears a stale lock. `runepost probe <harness/agent/model>` runs that agent the way a step does and checks it can call runepost's MCP server, which runepost attaches to every run by itself (claude and copilot get a per-run MCP config file, opencode gets `OPENCODE_CONFIG_CONTENT`); it posts nothing. Runepost commits to the task branch and never pushes.
 
 See [docs/quickstart.md](docs/quickstart.md) for a first task end to end.
